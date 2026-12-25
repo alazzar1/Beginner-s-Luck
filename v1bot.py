@@ -1,6 +1,7 @@
 # Imports
 import chess
 import random
+import time
 
 # -- Constants ------------------------------------------------------------------
 PIECE_VALUES = {
@@ -11,32 +12,53 @@ PIECE_VALUES = {
         chess.QUEEN: 9,
         chess.KING: 0
     }
+PIECES = [chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN, chess.KING]
 # Constants for TT flags
 EXACT = 0
 LOWER_BOUND = 1  # beta cutoff (score is at least this good for the side to move)
 UPPER_BOUND = 2  # failed low (score is at most this good)
+MAX_TIME = 15.0  # Maximum time allowed for the bot to make a move (in seconds)
 
 # -- Global Variables ------------------------------------------------------------------
-transposition_table = {}
+transposition_table = {}    # Transposition table to store previously evaluated positions; 
+                            # Evaluation is stored as a tuple (score, flag, repetition_count, remaining_depth);
+                            # Where flag indicates whether the score is exact, a lower bound, or an upper bound
+
+deadline = float('inf')     # time.monotonic() value at which the search must stop
+
+
+class SearchTimeout(Exception):
+    pass
+
+
+def check_time():
+    if time.monotonic() >= deadline:
+        raise SearchTimeout
+
 
 # -- Main Functions ------------------------------------------------------------------
 def get_move(board: chess.Board) -> chess.Move:
     #Find the best move to take based on a simple material evaluation
-    max_depth = 5  # Look <max_depth> plies ahead
+    global deadline
+    deadline = time.monotonic() + MAX_TIME
+
+    max_depth = 8  # Look <max_depth> plies ahead
     if is_endgame(board):
-        max_depth = 8  # Look deeper in endgame
-    best_move = None
-    
-    # Evaluate each legal move using minimax and choose the best one
+        max_depth = 12  # Look deeper in endgame
+
+    moves = order_moves(board)
+    best_move = moves[0] if moves else None  # always have a move to return
+    search_board = board.copy()  # a timeout can leave this mid-search; the real board is untouched
+
     for depth in range(1, max_depth + 1):
-        if depth == max_depth:
-            best_move = get_move_at_depth(board, depth, hint=best_move, last_search=True)
-        else:
-            best_move = get_move_at_depth(board, depth, hint=best_move, last_search=False)
-            
+        try:
+            best_move = get_move_at_depth(search_board, depth, hint=best_move)
+        except SearchTimeout:
+            break  # keep the move from the last completed depth
+
     return best_move
 
-def get_move_at_depth(board: chess.Board, depth: int, hint: chess.Move = None, last_search: bool = False) -> chess.Move:
+def get_move_at_depth(board: chess.Board, depth: int, hint: chess.Move = None) -> chess.Move:
     # Get the best move at a specific depth
     # Initialize limits and trackers
     alpha = float('-inf')
@@ -50,9 +72,9 @@ def get_move_at_depth(board: chess.Board, depth: int, hint: chess.Move = None, l
         moves = [hint] + [move for move in moves if move != hint]
     for move in moves:
         board.push(move)
-        value = minimax(board, depth - 1, alpha, beta, last_search)  # Look <depth> plies ahead
+        value = minimax(board, depth - 1, alpha, beta)  # Look <depth> plies ahead
         board.pop()
-        
+
         # For white, maximize the value; for black, minimize it
         if board.turn == chess.WHITE:
             if value > best_value or best_move is None:
@@ -75,119 +97,116 @@ def get_difference(board: chess.Board) -> int:
         value -= len(board.pieces(piece_type, chess.BLACK)) * PIECE_VALUES[piece_type]
     return value
 
-def minimax(board: chess.Board, depth: int, alpha: int, beta: int, last_search: bool = False) -> int:
+def minimax(board: chess.Board, depth: int, alpha: int, beta: int) -> int:
+    check_time()
     # Minimax algorithm to evaluate the position after <depth> moves
     # Base case: if gameover, return the winner or draw
     if not any(board.legal_moves):
-        return result_eval(board)
-    elif board.is_repetition(3):
+        return result_eval(board, depth)
+
+    # Transposition values
+    score = 0
+    flag = None
+    remaining_depth = depth
+
+    if board.is_repetition(3) or board.is_insufficient_material():
         return 0
 
-    alpha_orig = alpha  # Save original alpha to determine flag at the end
-    beta_orig = beta  # Save original beta to determine flag at the end
-
-    # Transposition table lookup
-    board_key = (board._transposition_key(), depth)
-    if board_key in transposition_table:
-        score, flag = transposition_table[board_key]
+    key = board._transposition_key()
+    entry = transposition_table.get(key)
+    if entry is not None and entry[2] >= depth:
+        score, flag, _ = entry
         if flag == EXACT:
             return score
-        elif flag == LOWER_BOUND:
+        if flag == LOWER_BOUND:
             alpha = max(alpha, score)
         elif flag == UPPER_BOUND:
             beta = min(beta, score)
         if alpha >= beta:
             return score
+
+    alpha_orig = alpha  # Save original alpha to determine flag at the end
+    beta_orig = beta  # Save original beta to determine flag at the end
         
     # After transposition table lookup, check if the search should be terminated
     if depth == 0:
-        if last_search:
-            return quiescence(board, alpha, beta)
-        else:
-            return get_difference(board)
+        return quiescence(board, alpha, beta)
 
     ordered_moves = order_moves(board)
 
+    best = 0
     if board.turn == chess.WHITE:
         # Maximizing player (white)
         max_eval = float('-inf')
         # Evaluate each move and update the maximum evaluation
         for move in ordered_moves:
             board.push(move)
-            eval = minimax(board, depth - 1, alpha, beta, last_search)
+            eval = minimax(board, depth - 1, alpha, beta)
             board.pop()
             max_eval = max(max_eval, eval)
             alpha = max(alpha, max_eval)
             if beta <= alpha:
                 break
 
-        # Determine and store flag
-        if max_eval <= alpha_orig:
-            flag = UPPER_BOUND
-        elif max_eval >= beta:
-            flag = LOWER_BOUND
-        else:
-            flag = EXACT
-        transposition_table[board_key] = (max_eval, flag)
-        return max_eval
+        best = max_eval
     else:
         # Minimizing player (black)
         min_eval = float('inf')
         # Evaluate each move and update the minimum evaluation
         for move in ordered_moves:
             board.push(move)
-            eval = minimax(board, depth - 1, alpha, beta, last_search)
+            eval = minimax(board, depth - 1, alpha, beta)
             board.pop()
             min_eval = min(min_eval, eval)
             beta = min(beta, min_eval)
             if alpha >= beta:
                 break
         
-        # Determine and store flag
-        if min_eval >= beta_orig:
-            flag = UPPER_BOUND
-        elif min_eval <= alpha_orig:
-            flag = LOWER_BOUND
-        else:
-            flag = EXACT
-        transposition_table[board_key] = (min_eval, flag)
-        return min_eval
+        best = min_eval
+
+    # Determine and store flag
+    if best <= alpha_orig:
+        flag = UPPER_BOUND
+    elif best >= beta_orig:
+        flag = LOWER_BOUND
+    else:
+        flag = EXACT
+    transposition_table[key] = (best, flag, depth)
+    return best
     
 def quiescence(board, alpha, beta):
-    # Quiescence search to avoid horizon effect
-    stand_pat = get_difference(board)
-    
-    # Search for captures to avoid horizon effect
-    if board.turn == chess.WHITE:
-        # If the stand-pat is already better than beta, return beta
-        if stand_pat >= beta:
-            return beta
-        alpha = max(alpha, stand_pat)
-        # Evaluate each capture and update the alpha value
-        for move in board.legal_moves:
-            if board.is_capture(move):
-                board.push(move)
-                score = quiescence(board, alpha, beta)
-                board.pop()
-                if score >= beta:
-                    return beta
-                alpha = max(alpha, score)
-        return alpha
-    else:
-        # If the stand-pat is already worse than alpha, return alpha
-        if stand_pat <= alpha:
-            return alpha
-        beta = min(beta, stand_pat)
-        # Evaluate each capture and update the beta value
-        for move in board.legal_moves:
-            if board.is_capture(move):
-                board.push(move)
-                score = quiescence(board, alpha, beta)
-                board.pop()
-                if score <= alpha:
-                    return alpha
-                beta = min(beta, score)
-        return beta
+    check_time()
+    if not any(board.legal_moves):
+        return result_eval(board, 0)
+    in_check = board.is_check()
+    white = board.turn == chess.WHITE
+
+    if not in_check:  # you can't "stand pat" while in check
+        stand_pat = get_difference(board)
+        if white:
+            if stand_pat >= beta:
+                return beta
+            alpha = max(alpha, stand_pat)
+        else:
+            if stand_pat <= alpha:
+                return alpha
+            beta = min(beta, stand_pat)
+
+    # In check: every evasion. Otherwise: captures only. Best captures first.
+    moves = [m for m in order_moves(board) if in_check or board.is_capture(m)]
+    for move in moves:
+        board.push(move)
+        score = quiescence(board, alpha, beta)
+        board.pop()
+        if white:
+            if score >= beta:
+                return beta
+            alpha = max(alpha, score)
+        else:
+            if score <= alpha:
+                return alpha
+            beta = min(beta, score)
+    return alpha if white else beta
 
 def order_moves(board, killer_moves=None):
     # Order moves to improve alpha-beta pruning efficiency: captures first, then others
@@ -224,10 +243,10 @@ def order_moves(board, killer_moves=None):
 
     return sorted(board.legal_moves, key=priority)
 
-def result_eval(board: chess.Board) -> int:
+def result_eval(board: chess.Board, remaining_depth: int) -> int:
     # Evaluate the result of the game (checkmate or stalemate)
     if board.is_checkmate():
-        return float('inf') if board.turn == chess.BLACK else -float('inf')
+        return 1000+remaining_depth if board.turn == chess.BLACK else -(1000+remaining_depth)
     if board.is_stalemate():
         return 0
     return get_difference(board)
@@ -235,7 +254,7 @@ def result_eval(board: chess.Board) -> int:
 def is_endgame(board: chess.Board) -> bool:
     # Check if the game is in endgame
     value = 0
-    for piece_type in PIECE_VALUES:
-        value += len(board.pieces(piece_type, chess.WHITE)) * PIECE_VALUES[piece_type]
-        value += len(board.pieces(piece_type, chess.BLACK)) * PIECE_VALUES[piece_type]
-    return value < 20  # Simple endgame check based on material count
+    for piece in board.piece_map().values():
+        if piece.piece_type in PIECES:
+            value += 1
+    return value < 13  # Simple endgame check based on piece count

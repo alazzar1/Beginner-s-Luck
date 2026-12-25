@@ -1,10 +1,9 @@
-from turtle import color
-
 import chess
 import random
 import pygame
 import sys
 import os
+import traceback
 import importlib.util
 import tkinter as tk
 from tkinter import filedialog
@@ -213,6 +212,10 @@ class ChessApp:
         self.status_font  = pygame.font.SysFont("segoeui,helvetica,arial", 15, bold=True)
 
     def reset(self):
+        # Edit mode state
+        self.edit_mode      = False
+        self.edit_selection = None   # (piece_type, color) or "EMPTY" or None
+        
         # Reset the game state
         self.start_prompt()
         self.selected_sq  = None
@@ -220,13 +223,9 @@ class ChessApp:
         self.last_move    = None
         self.move_history = []   # list of SAN strings
         self.scroll_offset= 0
-        self.game_over    = self.board.is_game_over()
-        self.flipped      = False
+        self.flipped = self.player_color == chess.BLACK
         self.bot_delay    = 10    # ms countdown before bot moves
-
-        # Edit mode state
-        self.edit_mode      = False
-        self.edit_selection = None   # (piece_type, color) or "EMPTY" or None
+        self.game_over = False if self.edit_mode else self.board.is_game_over()
 
     # -- Drawing --------------------------------------------------------------
     def draw_board(self):
@@ -237,7 +236,7 @@ class ChessApp:
                 col = file
                 row = rank if self.flipped else 7 - rank
                 x, y = col * SQUARE_SIZE, row * SQUARE_SIZE
-                light = (file + rank) % 2 == 0
+                light = (col + row) % 2 == 0
                 pygame.draw.rect(self.screen,
                                  LIGHT_SQ if light else DARK_SQ,
                                  (x, y, SQUARE_SIZE, SQUARE_SIZE))
@@ -399,65 +398,33 @@ class ChessApp:
         piece_order = [chess.KING, chess.QUEEN, chess.ROOK,
                        chess.BISHOP, chess.KNIGHT, chess.PAWN]
  
-        cell = 50
-        gap  = 8
-        start_y = 110
-        self.palette_rects = {}  # selection_key -> rect
- 
-        # Draw the piece palette
-        for col_i, color in enumerate((chess.WHITE, chess.BLACK)):
-            col_x = px + 16 + col_i * (cell + gap)
-            label = "White" if color == chess.WHITE else "Black"
-            lbl = self.label_font.render(label, True, TEXT_GRAY)
-            self.screen.blit(lbl, (col_x, start_y - 18))
- 
-            # Draw the pieces for each color
-            for row_i, piece_type in enumerate(piece_order):
-                y = start_y + row_i * (cell + gap)
-                rect = pygame.Rect(col_x, y, cell, cell)
- 
-                # Draw the piece
+        cell, start_y = 36, 110
+        self.palette_rects = {}
+        for row, color in enumerate((chess.WHITE, chess.BLACK)):
+            for col, piece_type in enumerate(piece_order):
+                rect = pygame.Rect(px + 12 + col * 40, start_y + row * 44, cell, cell)
                 key = (piece_type, color)
-                selected = self.edit_selection == key
-                bg = ACCENT if selected else PANEL_LIGHT
-                pygame.draw.rect(self.screen, bg, rect, border_radius=8)
-                if selected:
-                    pygame.draw.rect(self.screen, (255, 255, 255), rect,
-                                     width=2, border_radius=8)
- 
-                # Render the piece symbol
-                sym = PIECE_SYMBOLS[(piece_type, color)]
+                pygame.draw.rect(self.screen, ACCENT if self.edit_selection == key else PANEL_LIGHT,
+                                 rect, border_radius=8)
                 fcolor = (255, 255, 255) if color == chess.WHITE else (25, 25, 25)
-                surf = self.piece_font.render(sym, True, fcolor)
-                # scale font down a touch for the smaller cell if needed
-                r = surf.get_rect(center=rect.center)
-                self.screen.blit(surf, r)
- 
+                surf = self.piece_font.render(PIECE_SYMBOLS[key], True, fcolor)
+                scale = cell / max(surf.get_size())
+                surf = pygame.transform.smoothscale(
+                        surf, (int(surf.get_width() * scale), int(surf.get_height() * scale)))
+                self.screen.blit(surf, surf.get_rect(center=rect.center))
                 self.palette_rects[key] = rect
- 
-        # Eraser button
-        eraser_y = start_y + len(piece_order) * (cell + gap) + 6
-        eraser_rect = pygame.Rect(px + 16, eraser_y, 2 * cell + gap, 38)
-        selected = self.edit_selection == "EMPTY"
-        bg = ACCENT if selected else PANEL_LIGHT
-        pygame.draw.rect(self.screen, bg, eraser_rect, border_radius=8)
-        if selected:
-            pygame.draw.rect(self.screen, (255, 255, 255), eraser_rect,
-                             width=2, border_radius=8)
+
+        eraser = pygame.Rect(px + 8, 200, PANEL_WIDTH - 16, 34)
+        pygame.draw.rect(self.screen, ACCENT if self.edit_selection == "EMPTY" else PANEL_LIGHT,
+                        eraser, border_radius=8)
         lbl = self.btn_font.render("Erase (empty square)", True, BTN_TEXT)
-        self.screen.blit(lbl, lbl.get_rect(center=eraser_rect.center))
-        self.palette_rects["EMPTY"] = eraser_rect
- 
-        # Clear board / Start position quick actions
-        actions_y = eraser_y + 50
-        self.btn_clear_board = self._draw_button("Clear Board", px + 8, actions_y)
-        self.btn_start_pos   = self._draw_button("Starting Position", px + 8, actions_y + 40)
- 
-        # Side-to-move toggle
-        turn_y = actions_y + 88
-        turn_label = "Side to move: White" if self.board.turn == chess.WHITE \
-                    else "Side to move: Black"
-        self.btn_turn = self._draw_button(turn_label, px + 8, turn_y)
+        self.screen.blit(lbl, lbl.get_rect(center=eraser.center))
+        self.palette_rects["EMPTY"] = eraser
+
+        self.btn_clear_board = self._draw_button("Clear Board", px + 8, 250)
+        self.btn_start_pos = self._draw_button("Starting Position", px + 8, 290)
+        side = "White" if self.board.turn == chess.WHITE else "Black"
+        self.btn_turn = self._draw_button(f"Side to move: {side}", px + 8, 330)
 
     def _draw_button(self, label, x, y, active=False):
         # Draw a button with the given label at the specified position.
@@ -550,31 +517,27 @@ class ChessApp:
         self.status_msg     = "Editing: click a piece, then a square"
  
     def exit_edit_mode(self):
-        # Exit edit mode
-        self.edit_mode      = False
-        self.edit_selection = None
- 
-        # Validate the board position
+        self.pick_turn()  # choose the side first, then validate
+
         if not self.board.is_valid():
-            # Keep editing but warn — most common cause: missing/duplicate kings
-            self.status_msg = f"Invalid position: {self.board.status().name} — still editing"
-            self.edit_mode  = True
+            self.status_msg = f"Invalid position: {self.board.status().name}"
+            self.edit_mode = True
             return
- 
-        # Reset the game state
-        self.game_over   = False
-        self.last_move   = None
+
+        self.last_move = None
         self.move_history = []
         self.scroll_offset = 0
-        turn_str = "White" if self.board.turn == self.player_color else "Bot"
-        self.status_msg  = "Your turn  (White)" if self.board.turn == chess.WHITE \
-                           else "Your turn  (Black)"
- 
-        # Initialize the game
-        self.pick_turn()
-        if self.board.turn != self.player_color:
+        self.selected_sq = None
+        self.legal_targets = set()
+        self.game_over = self.board.is_game_over()
+
+        if self.game_over:
+            self.game_over_msg()
+        elif self.board.turn != self.player_color:
             self.status_msg = "Bot thinking…"
-            self.bot_delay  = 400
+            self.bot_delay = 400
+        else:
+            self.status_msg = "Your turn"
 
     def pick_turn(self):
         # Prompt user to choose which color's turn it is
@@ -726,14 +689,16 @@ class ChessApp:
     def bot_play(self):
         # Play a move for the bot
         if self.game_over or self.board.turn == self.player_color or self.board.is_repetition(3):
+            self.game_over_msg() # Notify if the game is over
             return
         # Ask bot (if loaded) or pick a random legal move
         if self.bot is not None:
             try:
-                move = self.bot.get_move(self.board)
+                move = self.bot.get_move(self.board.copy(stack=True))
             except Exception as e:
+                traceback.print_exc()
                 self.status_msg = f"Bot error: {e}"
-                self._end_game()
+                self.game_over = True
                 return
         else:
             moves = list(self.board.legal_moves)
@@ -746,7 +711,7 @@ class ChessApp:
         # Ensure the move is legal for the current position
         if move not in self.board.legal_moves:
             self.status_msg = "Bot returned illegal move"
-            self._end_game()
+            self.game_over = True
             return
 
         # Execute the move
@@ -767,17 +732,24 @@ class ChessApp:
         # End the game
         self.game_over = True
         outcome = self.board.outcome()
-        if outcome is None:
-            return
-        if outcome.winner is None:
-            if self.board.is_repetition(3):
+        self.game_over_msg()
+
+    def game_over_msg(self):
+        # Display a message if the game is over
+        if self.game_over:
+            if self.board.is_checkmate():
+                color = "White" if self.board.turn == chess.BLACK else "Black"
+                self.status_msg = f"Checkmate! {color} wins!"
+            elif self.board.is_stalemate():
+                self.status_msg = "Draw — stalemate"
+            elif self.board.is_insufficient_material():
+                self.status_msg = "Draw — insufficient material"
+            elif self.board.is_seventyfive_moves():
+                self.status_msg = "Draw — 75-move rule"
+            elif self.board.is_repetition(3):
                 self.status_msg = "Draw — threefold repetition"
             else:
-                self.status_msg = "Draw — stalemate"
-        elif outcome.winner == self.player_color:
-            self.status_msg = "You win! 🎉"
-        else:
-            self.status_msg = "Bot wins!"
+                self.status_msg = "Game over"
 
     # -- Main loop ------------------------------------------------------------
     def run(self):
